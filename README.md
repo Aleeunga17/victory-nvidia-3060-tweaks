@@ -42,6 +42,16 @@ Measured numbers and context are in [`docs/RESULTS.md`](docs/RESULTS.md).
 Raw FPS are still below the target; with frame generation the user reports roughly
 50-60 FPS while driving.
 
+## Languages / Linguaggi usati
+
+| Language | Where | Notes |
+|---|---|---|
+| **Rust** | local worktrees, `crates/victory-gpu/src/` (`draw.rs`, `pool.rs`, `host.rs`, `titlewrite.rs`, …) | runtime switches and fixes. Not published here: this repo is docs-only, so GitHub's language bar does not count it, but it is tracked as a repo topic. |
+| **PowerShell** | `scripts/preflight-profile.ps1`, local launcher/preflight scripts | checks, launches, pad helper |
+| **JSON** | `profiles/templates/*.json` | profile configuration |
+| **Markdown** | `README.md`, `docs/**` | documentation and notes |
+| **Italiano / English** | `docs/it/**` and the rest of `docs/**` | natural languages used for the notes |
+
 ## Layout
 
 ```
