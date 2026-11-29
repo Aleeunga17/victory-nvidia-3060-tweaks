@@ -1,0 +1,17 @@
+# Local-only material: never publish
+local/
+*.exe
+*.dll
+*.log
+*.log.err
+logs/
+cache/
+data/
+victory-settings*.txt
+active-profile*.txt
+*-pre-*.txt
+
+# Editor/OS noise
+.DS_Store
+Thumbs.db
+*.tmp
