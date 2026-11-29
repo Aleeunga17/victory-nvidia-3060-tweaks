@@ -31,6 +31,15 @@ To use a different game path or install folder:
 .\victory-setup.exe -GameExe "D:\Your\Game\game_scarlett_master.exe" -InstallRoot "D:\VIctory-3060"
 ```
 
+## Fallback if Windows blocks the exe
+
+The exe is unsigned, so SmartScreen or Defender may block it. See
+[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md). Without any exe, run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (irm https://raw.githubusercontent.com/Aleeunga17/victory-nvidia-3060-tweaks/master/bootstrap.ps1)"
+```
+
 ## Option 2 — clone and run the PowerShell installer
 
 ```powershell

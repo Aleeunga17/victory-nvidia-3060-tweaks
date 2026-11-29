@@ -64,7 +64,8 @@ cd victory-nvidia-3060-tweaks
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -GameExe "E:\Giochi\GTA6_Xbox\game_scarlett_master.exe"
 ```
 
-Full details: [`INSTALL.md`](INSTALL.md).
+Full details: [`INSTALL.md`](INSTALL.md). If Windows blocks the unsigned exe, see
+[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) or use `bootstrap.ps1`.
 
 ## Languages used
 
@@ -84,6 +85,7 @@ LICENSE                   GPL-3.0, inherited from the upstream source
 CHANGELOG.md              dated history
 INSTALL.md                one-command install and release binary
 install.ps1               shared installer logic used by victory-setup.exe
+bootstrap.ps1             no-exe fallback installer (PowerShell only)
 tools/installer.rs        tiny Rust wrapper -> victory-setup.exe
 source/                   full upstream-derived Rust source (commit 03e7fba4)
 patches/                  accepted-fixes.patch, experimental-caches.patch
@@ -96,6 +98,7 @@ docs/
   TEST_PROTOCOL.md        preflight, keys and cleanup rules
   RESULTS.md              measured runs
   TEST_HISTORY.md         saved settings and test history
+  TROUBLESHOOTING.md      blocked exe, SmartScreen, PowerShell fallback
   PUBLIC_SOURCES.md       upstream links and what we did/did not take
 profiles/
   README.md               placeholder meaning

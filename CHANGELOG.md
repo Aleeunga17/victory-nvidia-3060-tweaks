@@ -36,3 +36,9 @@ Dates are local (29 November 2026).
   saved F1 value `VICTORY_MENU_FRAMEGEN=6` is deliberately left unchanged.
 - Updated the status table: the three fixes are compiled/default off and still
   need a clean one-at-a-time test.
+
+## 2026-11-29 — installer fallback
+
+- Added `docs/TROUBLESHOOTING.md` for SmartScreen/Defender and unsigned-exe issues.
+- Added `bootstrap.ps1`, a PowerShell-only fallback that installs without running
+  the setup executable. Still no game files involved.
