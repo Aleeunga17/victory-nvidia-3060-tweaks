@@ -2,14 +2,14 @@
 
 ## `preflight-profile.ps1`
 
-Generic check for a profile template. It verifies the name, the accepted display
-settings, the three accepted fixes, the binary SHA (when supplied) and that no
+Generic check for a profile template. It verifies the name, the saved display
+settings, the three compiled fix switches, the binary SHA and that no
 game/wrapper process is running.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\preflight-profile.ps1 `
   -Profile .\profiles\templates\camp-all-three-fixes-fg6-dlss.json `
-  -ExpectedSha 1462EAB8200CDF0729A807D69328DD1D06A2DFDC9078FA57E309B3C168107F20
+  -ExpectedSha A243BD2986092AF80FF0A93178D75E602933BF4FDDA6498F96C34615914FD7EA
 ```
 
 It prints `WARN` for `<PLACEHOLDER>` paths: replace them in your local copy before

@@ -1,0 +1,472 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index e2b279a0..535d66c9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -639,6 +639,7 @@ dependencies = [
+  "victory-core",
+  "victory-formats",
+  "victory-game",
++ "victory-gpu",
+  "victory-hle",
+  "victory-loader",
+  "victory-pe",
+diff --git a/apps/victory/Cargo.toml b/apps/victory/Cargo.toml
+index efaa1091..c06bc21d 100644
+--- a/apps/victory/Cargo.toml
++++ b/apps/victory/Cargo.toml
+@@ -11,6 +11,7 @@ publish.workspace = true
+ victory-core.workspace = true
+ victory-pe.workspace = true
+ victory-loader.workspace = true
++victory-gpu.workspace = true
+ victory-hle.workspace = true
+ victory-shader = { workspace = true, features = ["host"] }
+ victory-game.workspace = true
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index 75fe0605..75405a12 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -330,9 +330,21 @@ pub fn run(
+         let size = image.info().size_of_image as usize;
+         // SAFETY: the image stays mapped, and nothing of it has run yet.
+         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
++        // With the adaptive cull on, take ownership of the engine's threshold
++        // before its settings pass can overwrite it.
++        if victory_gpu::draw_cull::asked() {
++            // SAFETY: the image stays mapped, and nothing of it has run yet.
++            unsafe { victory_loader::engine::hold_small_cull(image.base(), size) };
++        }
+         // RAGE 9 engine knobs (LOD scale, small-object cull, vehicle LOD bias).
+         // SAFETY: the image stays mapped, and nothing of it has run yet.
+         unsafe { victory_loader::engine::apply_asked(image.base(), size) };
++        // Bind our adaptive small-object cull to RAGE 9's live threshold.
++        let rva = victory_loader::engine::SMALL_CULL_GLOBAL_RVA;
++        if rva.checked_add(std::mem::size_of::<f32>()).is_some_and(|end| end <= size) {
++            // SAFETY: the image stays mapped and four bytes at the RVA are in it.
++            unsafe { victory_gpu::draw_cull::set_title_global(image.base() + rva) };
++        }
+     }
+     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
+     // clock ticks at that interval (victory-gpu), and the title is given
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 8774fee9..3ae1155e 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -8,6 +8,7 @@
+ //! stencil reference, topology, targets) is set on the host list as the
+ //! title sets it.
+ 
++use std::collections::HashMap;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use victory_shader::resource::RootIndexedView;
+@@ -206,6 +207,22 @@ fn recheck_soon() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SOON").is_none_or(|v| v != "0"))
+ }
+ 
++/// Whether repeated root-constant sets on one host list are skipped when the
++/// parameter and every dword are the same (`VICTORY_ROOT_CONST_CACHE=1`; off
++/// by default). The values are compared before the driver call is skipped.
++fn root_const_cache() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_CONST_CACHE").is_some_and(|v| v == "1"))
++}
++
++/// Whether the shader-hash half of bake detection is memoized per host
++/// pipeline (`VICTORY_BAKE_DETECT_CACHE=1`; off by default). The per-draw
++/// structural check stays as it is.
++fn bake_detect_cache() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_DETECT_CACHE").is_some_and(|v| v == "1"))
++}
++
+ /// Frames ahead the pass before a bake takes slots from that are due only
+ /// then ([`bake_exact`]): those of notices (1 and 2), and the first looks
+ /// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
+@@ -486,6 +503,31 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
+     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
+ }
+ 
++/// One root-constant set last made on a title list's host list, for
++/// `VICTORY_ROOT_CONST_CACHE`. A root signature holds 64 dwords; larger sets
++/// are always sent, as before.
++#[derive(Clone, Copy)]
++struct RootConstants {
++    param: u32,
++    dwords: usize,
++    values: [u32; 64],
++}
++
++impl RootConstants {
++    fn same(&self, param: u32, values: &[u32]) -> bool {
++        self.param == param && self.dwords == values.len() && self.values[..self.dwords] == *values
++    }
++
++    fn new(param: u32, values: &[u32]) -> Option<Self> {
++        if values.len() > 64 {
++            return None;
++        }
++        let mut entry = Self { param, dwords: values.len(), values: [0; 64] };
++        entry.values[..values.len()].copy_from_slice(values);
++        Some(entry)
++    }
++}
++
+ /// What one title list has set, and what its host list was last given.
+ #[derive(Default)]
+ pub(crate) struct State {
+@@ -494,6 +536,12 @@ pub(crate) struct State {
+     heaps: [usize; 2],
+     graphics: Vec<Root>,
+     compute: Vec<Root>,
++    /// Root constants last set on the host list, per stage, for
++    /// [`root_const_cache`]. Cleared when the root signature or host list changes.
++    root_constants: [Vec<RootConstants>; 2],
++    /// Shader-hash bake results by host-pipeline pointer, for
++    /// `VICTORY_BAKE_DETECT_CACHE`. The per-draw structural check is not cached.
++    bake_shaders: HashMap<usize, bool>,
+     vertex: [VertexView; 32],
+     index: IndexView,
+     /// Bound render target and depth resources, for their host states.
+@@ -1585,6 +1633,9 @@ impl State {
+     pub(crate) fn replay(&mut self, list: &HostList) {
+         self.host_pipeline = 0;
+         self.host_roots = [0; 2];
++        for stage in &mut self.root_constants {
++            stage.clear();
++        }
+         self.host_heaps = [0; 2];
+         self.host_heaps_set = false;
+         if self.topology_set {
+@@ -1946,6 +1997,7 @@ impl State {
+                 }
+             }
+             self.host_roots[usize::from(compute)] = root;
++            self.root_constants[usize::from(compute)].clear();
+         }
+         // By host object: a title pipeline released and another made at its
+         // address is another host pipeline (the list keeps the old one).
+@@ -2023,12 +2075,27 @@ impl State {
+                     self.user.clear();
+                     self.user.extend_from_slice(values);
+                 }
+-                // SAFETY: an open list; `values` covers the parameter.
+-                unsafe {
+-                    if compute {
+-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+-                    } else {
+-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
++                let use_cache = root_const_cache();
++                let cached = use_cache
++                    && self.root_constants[usize::from(compute)]
++                        .iter()
++                        .any(|c| c.same(param, values));
++                if !cached {
++                    // SAFETY: an open list; `values` covers the parameter.
++                    unsafe {
++                        if compute {
++                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
++                        } else {
++                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
++                        }
++                    }
++                    if use_cache && let Some(fresh) = RootConstants::new(param, values) {
++                        let stage = &mut self.root_constants[usize::from(compute)];
++                        if let Some(old) = stage.iter_mut().find(|c| c.param == param) {
++                            *old = fresh;
++                        } else {
++                            stage.push(fresh);
++                        }
+                     }
+                 }
+             }
+@@ -2578,11 +2645,24 @@ impl State {
+     /// and structurally detects depth-less 4+ MRT square atlas bakes
+     /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
+     /// bake `neutral()` or `null` stand-ins into permanent ped textures.
+-    fn is_bake_draw(&self, p: &HostPipeline) -> bool {
+-        if p.stages.iter().any(|s| {
+-            let h = s.shader.hash.as_str();
+-            BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
+-        }) {
++    fn is_bake_draw(&mut self, p: &HostPipeline) -> bool {
++        let use_cache = bake_detect_cache();
++        let key = p as *const HostPipeline as usize;
++        let known = if use_cache {
++            self.bake_shaders.get(&key).copied()
++        } else {
++            None
++        };
++        let hashed = known.unwrap_or_else(|| {
++            p.stages.iter().any(|s| {
++                let h = s.shader.hash.as_str();
++                BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
++            })
++        });
++        if known.is_none() && use_cache {
++            self.bake_shaders.insert(key, hashed);
++        }
++        if hashed {
+             return true;
+         }
+         self.depth == 0
+@@ -2811,7 +2891,7 @@ impl State {
+     /// on a dedicated internal command list and descriptors are published only
+     /// after the GPU copy finishes so concurrent `VICTORY_THIN=1` lists can
+     /// never submit a bake draw ahead of its texture uploads.
+-    fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
++    fn early_textures(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
+         let (early_ms, bake_ms) = early_budgets();
+         if compute || (early_ms == 0 && bake_ms == 0) {
+             return;
+diff --git a/crates/victory-gpu/src/draw_cull.rs b/crates/victory-gpu/src/draw_cull.rs
+new file mode 100644
+index 00000000..1a8a66bd
+--- /dev/null
++++ b/crates/victory-gpu/src/draw_cull.rs
+@@ -0,0 +1,182 @@
++//! Adaptive small-object cull driven by the draws we actually submit.
++//!
++//! RAGE 9 keeps its `<smallCullThreshold>` as a plain float in title memory.
++//! `victory-loader` can set it once at startup (`VICTORY_SMALL_CULL`); this
++//! module can move it while the game runs, using the same draws/frame the
++//! frame-rate line already measures. It starts from the value already there
++//! (stock `1.0`, or whatever a startup patch set) and only moves between
++//! `1.0` and a small cap. Two high-draw samples raise it one step; two low
++//! samples lower it again, so a single busy second does not change the image.
++//!
++//! Off unless `VICTORY_DRAW_CULL_AUTO=1` (or `2`, `3`, or a float cap). It does
++//! not touch the upscaler, frame generation, resolution, audio, or any other
++//! engine knob.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering::Relaxed};
++
++/// Stock threshold: never cull more aggressively than this while idle.
++const MIN: f32 = 1.0;
++/// One step of the threshold.
++const STEP: f32 = 0.25;
++/// Draws/frame above which we try one step less work.
++const HIGH_DRAWS: f64 = 6500.0;
++/// Draws/frame below which we give the detail back.
++const LOW_DRAWS: f64 = 5000.0;
++/// Consecutive samples needed before moving the threshold.
++const STREAK_NEEDED: i32 = 2;
++
++/// Address of the title's float, passed in by the front end.
++static ADDRESS: AtomicUsize = AtomicUsize::new(0);
++/// Bits of the threshold currently written there.
++static CURRENT: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
++/// Consecutive high (positive) or low (negative) draw samples.
++static STREAK: AtomicI32 = AtomicI32::new(0);
++/// Set if Windows refuses a page protection change; then stop trying.
++static FAILED: AtomicBool = AtomicBool::new(false);
++
++fn parse_max(spec: &str) -> Option<f32> {
++    match spec.trim().to_ascii_lowercase().as_str() {
++        "" | "0" | "off" | "stock" => None,
++        "1" | "on" | "med" | "medium" => Some(2.0),
++        "2" | "high" => Some(3.0),
++        "3" | "max" | "ultra" => Some(4.5),
++        other => other.parse::<f32>().ok().filter(|v| v.is_finite() && (1.0..=4.5).contains(v)),
++    }
++}
++
++fn max_threshold() -> Option<f32> {
++    static MAX: OnceLock<Option<f32>> = OnceLock::new();
++    *MAX.get_or_init(|| {
++        let Ok(spec) = std::env::var("VICTORY_DRAW_CULL_AUTO") else {
++            return None;
++        };
++        let parsed = parse_max(&spec);
++        if parsed.is_none() && !matches!(spec.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "stock") {
++            tracing::warn!(
++                %spec,
++                "VICTORY_DRAW_CULL_AUTO: expected 1/on (cap 2.0), 2/high (3.0), 3/max (4.5), or a float 1.0..=4.5"
++            );
++        }
++        parsed
++    })
++}
++
++/// Whether the adaptive switch is on; the front end uses this to stop the
++/// title from writing its own threshold over ours.
++pub fn asked() -> bool {
++    max_threshold().is_some()
++}
++
++/// Writes one float into the mapped title image, briefly making the page writable.
++///
++/// # Safety
++/// `address` must stay mapped for the life of the process, and four bytes at it
++/// must belong to the title image (the caller checks the image size).
++fn write(address: usize, value: f32) -> bool {
++    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
++
++    let mut old = 0u32;
++    // SAFETY: the caller promises the address is mapped and four bytes long.
++    unsafe {
++        if VirtualProtect(address as *const _, std::mem::size_of::<f32>(), PAGE_READWRITE, &mut old) == 0 {
++            return false;
++        }
++        (address as *mut f32).write_unaligned(value);
++        let mut ignored = 0u32;
++        VirtualProtect(address as *const _, std::mem::size_of::<f32>(), old, &mut ignored);
++    }
++    true
++}
++
++/// Binds the adaptive cull to the title's `<smallCullThreshold>` and adopts the
++/// value already there as its starting point.
++///
++/// # Safety
++/// `address` must stay mapped and four bytes at it must belong to the title
++/// image. Call before the title runs, so reading and clamping it is safe.
++pub unsafe fn set_title_global(address: usize) {
++    let Some(max) = max_threshold() else {
++        return;
++    };
++    // SAFETY: the caller promises four readable bytes at `address`.
++    let raw = unsafe { (address as *const u32).read_unaligned() };
++    let current = f32::from_bits(raw);
++    let initial = if current.is_finite() && (0.25..=16.0).contains(&current) {
++        current.clamp(MIN, max)
++    } else {
++        MIN
++    };
++    ADDRESS.store(address, Relaxed);
++    CURRENT.store(initial.to_bits(), Relaxed);
++    STREAK.store(0, Relaxed);
++    FAILED.store(false, Relaxed);
++    if (initial - current).abs() > f32::EPSILON && !write(address, initial) {
++        FAILED.store(true, Relaxed);
++        tracing::warn!(address, "draw-cull auto: could not clamp the starting threshold; disabled");
++        return;
++    }
++    tracing::info!(
++        address,
++        initial,
++        max,
++        "draw-cull auto: enabled, adapting the small-object threshold to draws/frame"
++    );
++}
++
++/// Called once a second by the frame meter with the draws/frame it measured.
++pub(crate) fn sample(draws: f64) {
++    let Some(max) = max_threshold() else {
++        return;
++    };
++    let address = ADDRESS.load(Relaxed);
++    if address == 0 || FAILED.load(Relaxed) || !draws.is_finite() {
++        return;
++    }
++
++    let current = f32::from_bits(CURRENT.load(Relaxed));
++    let mut streak = STREAK.load(Relaxed);
++    if draws > HIGH_DRAWS {
++        streak = (streak + 1).min(STREAK_NEEDED);
++    } else if draws < LOW_DRAWS {
++        streak = (streak - 1).max(-STREAK_NEEDED);
++    } else {
++        streak = 0;
++    }
++
++    let next = if streak >= STREAK_NEEDED && current < max {
++        (current + STEP).min(max)
++    } else if streak <= -STREAK_NEEDED && current > MIN {
++        (current - STEP).max(MIN)
++    } else {
++        STREAK.store(streak, Relaxed);
++        return;
++    };
++
++    STREAK.store(0, Relaxed);
++    if write(address, next) {
++        CURRENT.store(next.to_bits(), Relaxed);
++        tracing::info!(draws, from = current, to = next, "draw-cull auto: threshold adjusted");
++    } else {
++        FAILED.store(true, Relaxed);
++        tracing::warn!(address, "draw-cull auto: could not write the title global; disabled");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parses_switch() {
++        assert_eq!(parse_max(""), None);
++        assert_eq!(parse_max("off"), None);
++        assert_eq!(parse_max("0"), None);
++        assert_eq!(parse_max("1"), Some(2.0));
++        assert_eq!(parse_max("high"), Some(3.0));
++        assert_eq!(parse_max("MAX"), Some(4.5));
++        assert_eq!(parse_max("2.5"), Some(2.5));
++        assert_eq!(parse_max("5"), None);
++        assert_eq!(parse_max("nan"), None);
++    }
++}
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 058add4a..ff4e3f7b 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -10032,6 +10032,7 @@ impl Meter {
+         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
+         METER_FPS_TENTHS.store((fps * 10.0).round() as u32, Ordering::Relaxed);
+         let draws = (drawn - self.drawn) as f64 / frames;
++        crate::draw_cull::sample(draws);
+         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+         // Of a frame, ms preparing submissions and ms waiting for the GPU.
+         let [cpu, gpu] = [0, 1].map(|i| {
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index d34f3505..4b0dfa7a 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -33,6 +33,8 @@ pub mod descriptor;
+ pub mod device;
+ #[cfg(windows)]
+ mod draw;
++#[cfg(windows)]
++pub mod draw_cull;
+ pub mod dxgi;
+ #[cfg(windows)]
+ mod external;
+diff --git a/crates/victory-loader/src/engine.rs b/crates/victory-loader/src/engine.rs
+index e776a263..14cbacdb 100644
+--- a/crates/victory-loader/src/engine.rs
++++ b/crates/victory-loader/src/engine.rs
+@@ -447,6 +447,33 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
+     }
+ }
+ 
++/// Stops `CSettingsManager::ApplySettings` putting its own small-object
++/// threshold into the global our adaptive controller owns. The two
++/// instructions at [`SMALL_CULL`] only do that copy, so NOPing them leaves the
++/// rest of settings application alone.
++///
++/// # Safety
++/// The image of `size` bytes at `base` stays mapped and no thread runs its
++/// code yet.
++#[cfg(windows)]
++pub unsafe fn hold_small_cull(base: usize, size: usize) {
++    let changes = [Change {
++        site: &SMALL_CULL,
++        code: vec![0x90; SMALL_CULL.bytes.len()],
++    }];
++    // SAFETY: the caller's promise.
++    let done = unsafe { crate::patch::apply_set(base, size, &changes) };
++    record_status("VICTORY_ENGINE_STATUS_SMALL_CULL", done);
++    let offset = format!("{:#x}", SMALL_CULL.at);
++    match done {
++        Patched::Done => tracing::info!(site = %offset, "engine: small-object cull write held for adaptive control"),
++        Patched::Differs => {
++            tracing::warn!(site = %offset, "engine: small-object cull write not held (bytes differ; another build?)")
++        }
++        Patched::Failed(why) => tracing::warn!(site = %offset, why, "engine: small-object cull write not held"),
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

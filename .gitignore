@@ -2,6 +2,7 @@
 local/
 *.exe
 *.dll
+*.pdb
 *.log
 *.log.err
 logs/

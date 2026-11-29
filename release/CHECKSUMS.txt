@@ -1,0 +1,12 @@
+VIctory NVIDIA — RTX 3060 12 GB release checksums
+Source commit: 03e7fba4 (full Rust source in ../source/)
+
+A243BD2986092AF80FF0A93178D75E602933BF4FDDA6498F96C34615914FD7EA  victory.exe
+D3F81F488AA7F3EF2D5EA61CB40A1D36884FBB40A749CE2A591114D925916F97  victory-setup.exe
+
+The three local fixes are compiled in but default off. Test one at a time.
+The user reports 4x frame generation from MFG Unlocker; the saved F1 value
+VICTORY_MENU_FRAMEGEN=6 is left unchanged.
+
+No game files, SDK binaries, logs or personal paths are shipped.
+Discord: https://discord.gg/E6YvGBYxSn

@@ -1,0 +1,380 @@
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 3ae1155e..e54e0626 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -223,6 +223,43 @@ fn bake_detect_cache() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_DETECT_CACHE").is_some_and(|v| v == "1"))
+ }
+ 
++/// Whether a root view already set on this host list, for the same stage and
++/// parameter, skips the driver's set call (`VICTORY_ROOT_VIEW_CACHE=1`; off
++/// by default). The bytes are still brought up to date for every draw: only
++/// the repeated `Set*Root*View` is skipped.
++fn root_view_cache() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_VIEW_CACHE").is_some_and(|v| v == "1"))
++}
++
++/// Whether a table's records already hashed in this list are taken from the
++/// hash made for a shorter table with the same first descriptor
++/// (`VICTORY_TABLE_PREFIX_CUT=1`; off by default). A prefix is reused only
++/// where this list already had that table ready for the same reader, so the
++/// records after the prefix are the only ones read again.
++fn table_prefix_cut() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_PREFIX_CUT").is_some_and(|v| v == "1"))
++}
++
++/// Whether a table's hash is reused in this list when the same reader already
++/// had that exact range ready (`VICTORY_TABLE_HASH_CACHE=1`; off by
++/// default). The same condition as [`ready_once`] makes the reuse safe; the
++/// hash of a range is otherwise read again as before.
++fn table_hash_cache() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_HASH_CACHE").is_some_and(|v| v == "1"))
++}
++
++/// Whether the same vertex and index buffer views skip the driver's input
++/// assembler set calls on one host list (`VICTORY_IA_BIND_CACHE=1`; off by
++/// default). The views, and their refreshes, are still rebuilt for every
++/// draw; only calls that would set what the list already has are skipped.
++fn ia_bind_cache() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_IA_BIND_CACHE").is_some_and(|v| v == "1"))
++}
++
+ /// Frames ahead the pass before a bake takes slots from that are due only
+ /// then ([`bake_exact`]): those of notices (1 and 2), and the first looks
+ /// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
+@@ -528,6 +565,39 @@ impl RootConstants {
+     }
+ }
+ 
++/// One root view last set on a title list's host list, for
++/// `VICTORY_ROOT_VIEW_CACHE`. `srv` is kept with the address: a parameter's
++/// kind comes from the root signature, but keeping it costs nothing and
++/// makes a repeated set safe even if a stage changes how it uses one.
++#[derive(Clone, Copy, PartialEq)]
++struct RootView {
++    param: u32,
++    srv: bool,
++    gpu: u64,
++}
++
++fn same_vertex(a: &D3D12_VERTEX_BUFFER_VIEW, b: &D3D12_VERTEX_BUFFER_VIEW) -> bool {
++    a.BufferLocation == b.BufferLocation
++        && a.SizeInBytes == b.SizeInBytes
++        && a.StrideInBytes == b.StrideInBytes
++}
++
++fn same_index(a: &D3D12_INDEX_BUFFER_VIEW, b: &D3D12_INDEX_BUFFER_VIEW) -> bool {
++    a.BufferLocation == b.BufferLocation
++        && a.SizeInBytes == b.SizeInBytes
++        && a.Format.0 == b.Format.0
++}
++
++type TableMap = std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
++
++/// Whether this list already had exactly this table ready for this reader,
++/// with nothing changed in the list since ([`ready_once`]'s condition).
++fn table_ready(fresh: &TableMap, key: &(u64, u32, u64), reader: (usize, usize, bool, usize), epoch: u64) -> bool {
++    fresh
++        .get(key)
++        .is_some_and(|known| known.epoch == epoch && known.ready.iter().any(|(r, _)| *r == reader))
++}
++
+ /// What one title list has set, and what its host list was last given.
+ #[derive(Default)]
+ pub(crate) struct State {
+@@ -539,6 +609,9 @@ pub(crate) struct State {
+     /// Root constants last set on the host list, per stage, for
+     /// [`root_const_cache`]. Cleared when the root signature or host list changes.
+     root_constants: [Vec<RootConstants>; 2],
++    /// Root views last set on the host list, per stage, for
++    /// [`root_view_cache`]. Cleared when the root signature or host list changes.
++    root_views: [Vec<RootView>; 2],
+     /// Shader-hash bake results by host-pipeline pointer, for
+     /// `VICTORY_BAKE_DETECT_CACHE`. The per-draw structural check is not cached.
+     bake_shaders: HashMap<usize, bool>,
+@@ -590,7 +663,19 @@ pub(crate) struct State {
+     host_heaps_set: bool,
+     /// Tables made afresh in this list: (table, slot count, contents) → first
+     /// dynamic slot.
+-    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
++    fresh_tables: TableMap,
++    /// Hashes made for each table range in this list, for
++    /// [`table_hash_cache`]: (table, descriptors) → hashes seen.
++    table_ranges: std::collections::HashMap<(u64, u32), Vec<u64>, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
++    /// Hash state after each prefix of a table hashed in this list, for
++    /// [`table_prefix_cut`]: (table, descriptors) → hash of those descriptors.
++    table_prefixes: std::collections::HashMap<(u64, u32), u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
++    /// Vertex buffer views last set on the host list, for
++    /// [`ia_bind_cache`]. A slot we have never set is `None` there: the host
++    /// list may still hold an older view, so that slot may not be skipped.
++    ia_vertices: Option<[Option<D3D12_VERTEX_BUFFER_VIEW>; 32]>,
++    /// The index buffer view last set on the host list, for [`ia_bind_cache`].
++    ia_index: Option<D3D12_INDEX_BUFFER_VIEW>,
+     /// The dynamic slots the list holds: title heap, host heap id, first,
+     /// count; given back when the list has run, is reset or released.
+     dynamic: Vec<(usize, u64, u32, u32)>,
+@@ -638,6 +723,8 @@ impl State {
+             crate::descriptor::release_dynamic(heap, id, first, n);
+         }
+         self.fresh_tables.clear();
++        self.table_ranges.clear();
++        self.table_prefixes.clear();
+         self.recording = 0;
+         self.root_srv_slots.clear();
+         self.root_uav_slots.clear();
+@@ -1636,6 +1723,11 @@ impl State {
+         for stage in &mut self.root_constants {
+             stage.clear();
+         }
++        for stage in &mut self.root_views {
++            stage.clear();
++        }
++        self.ia_vertices = None;
++        self.ia_index = None;
+         self.host_heaps = [0; 2];
+         self.host_heaps_set = false;
+         if self.topology_set {
+@@ -1867,11 +1959,9 @@ impl State {
+                 StrideInBytes: v.stride,
+             };
+         }
+-        // SAFETY: an open list; the views name live host buffers.
+-        unsafe {
+-            if count > 0 {
+-                l.IASetVertexBuffers(0, Some(&views[..count]));
+-            }
++        if count > 0 && !self.vertex_bind(count, &views) {
++            // SAFETY: an open list; the views name live host buffers.
++            unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
+         }
+         if indexed {
+             let v = self.index;
+@@ -1884,8 +1974,10 @@ impl State {
+                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                 Format: DXGI_FORMAT(v.format as i32),
+             };
+-            // SAFETY: an open list; the view names a live host buffer.
+-            unsafe { l.IASetIndexBuffer(Some(&view)) };
++            if !self.index_bind(&view) {
++                // SAFETY: an open list; the view names a live host buffer.
++                unsafe { l.IASetIndexBuffer(Some(&view)) };
++            }
+         }
+         const RENDER_TARGET: u32 = 0x4;
+         for &t in &self.targets {
+@@ -1916,6 +2008,82 @@ impl State {
+ 
+     /// A descriptor a shader reads through a table: its host slot made if
+     /// it changed, constant data copied, textures made readable.
++    /// Sets a root view, skipping the driver call if the same one was set on
++    /// this host list for this stage and parameter already
++    /// ([`root_view_cache`]). The caller has brought the bytes up to date;
++    /// this only saves the repeated set.
++    fn set_root_view(&mut self, list: &HostList, compute: bool, param: u32, srv: bool, gpu: u64) {
++        let stage = usize::from(compute);
++        let view = RootView { param, srv, gpu };
++        if root_view_cache() && self.root_views[stage].iter().any(|old| *old == view) {
++            return;
++        }
++        // SAFETY: an open list; the address is in live memory.
++        unsafe {
++            match (compute, srv) {
++                (false, false) => list.list.SetGraphicsRootConstantBufferView(param, gpu),
++                (false, true) => list.list.SetGraphicsRootShaderResourceView(param, gpu),
++                (true, false) => list.list.SetComputeRootConstantBufferView(param, gpu),
++                (true, true) => list.list.SetComputeRootShaderResourceView(param, gpu),
++            }
++        }
++        if root_view_cache() {
++            let stage = &mut self.root_views[stage];
++            if let Some(old) = stage.iter_mut().find(|old| old.param == param) {
++                *old = view;
++            } else {
++                stage.push(view);
++            }
++        }
++    }
++
++    /// Whether slots `0..count` are already set to `views` on this host list;
++    /// remembers the call if not. Slots outside `0..count` stay unknown: the
++    /// host list may still hold an older view there.
++    fn vertex_bind(&mut self, count: usize, views: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
++        if !ia_bind_cache() {
++            return false;
++        }
++        let known = self.ia_vertices.as_ref().is_some_and(|held| {
++            held[..count]
++                .iter()
++                .zip(&views[..count])
++                .all(|(old, new)| old.as_ref().is_some_and(|old| same_vertex(old, new)))
++        });
++        if !known {
++            let mut held = self.ia_vertices.unwrap_or([None; 32]);
++            for (slot, view) in held[..count].iter_mut().zip(&views[..count]) {
++                *slot = Some(*view);
++            }
++            self.ia_vertices = Some(held);
++        }
++        known
++    }
++
++    /// Whether `view` is already the host list's index buffer view; remembers
++    /// the call if not.
++    fn index_bind(&mut self, view: &D3D12_INDEX_BUFFER_VIEW) -> bool {
++        if !ia_bind_cache() {
++            return false;
++        }
++        let known = self.ia_index.is_some_and(|old| same_index(&old, view));
++        if !known {
++            self.ia_index = Some(*view);
++        }
++        known
++    }
++
++    /// Remembers a rectangle expansion's bind of one vertex buffer slot, so a
++    /// later draw with those same views need not bind them again.
++    fn note_vertex_bind(&mut self, slot: u32, view: D3D12_VERTEX_BUFFER_VIEW) {
++        if !ia_bind_cache() {
++            return;
++        }
++        let mut held = self.ia_vertices.unwrap_or([None; 32]);
++        held[slot as usize] = Some(view);
++        self.ia_vertices = Some(held);
++    }
++
+     /// What draws and dispatches share: heaps, our root signature, the
+     /// pipeline, and per stage the user data, root views and the
+     /// descriptors its tables hold.
+@@ -1998,6 +2166,7 @@ impl State {
+             }
+             self.host_roots[usize::from(compute)] = root;
+             self.root_constants[usize::from(compute)].clear();
++            self.root_views[usize::from(compute)].clear();
+         }
+         // By host object: a title pipeline released and another made at its
+         // address is another host pipeline (the list keeps the old one).
+@@ -2185,15 +2354,7 @@ impl State {
+                             None,
+                         ));
+                     }
+-                    // SAFETY: an open list; the address is in live memory.
+-                    unsafe {
+-                        match (compute, srv) {
+-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
+-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
+-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
+-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+-                        }
+-                    }
++                    self.set_root_view(list, compute, param, srv, gpu);
+                 }
+             }
+             for &(slot, param) in &stage.root_uavs {
+@@ -4571,6 +4732,50 @@ impl State {
+         }
+     }
+ 
++    /// Hashes the `n` record words of a table and remembers the hash for later
++    /// draws of this list ([`table_hash_cache`]). With [`table_prefix_cut`], a
++    /// prefix this list already made ready for the same reader is taken as the
++    /// starting hash, so only the words after it are read again. That changes
++    /// only which words are hashed, never a table's base or root-table value.
++    fn table_key(
++        &mut self,
++        table: u64,
++        n: u32,
++        reader: (usize, usize, bool, usize),
++        epoch: u64,
++    ) -> (u64, u32, u64) {
++        let mut h = RecordHash::default();
++        let mut from = 0;
++        if table_prefix_cut() {
++            // The longest prefix already hashed and brought up to date for
++            // this reader in this list; its words need not be read again.
++            for m in (1..n).rev() {
++                if let Some(&seed) = self.table_prefixes.get(&(table, m))
++                    && table_ready(&self.fresh_tables, &(table, m, seed), reader, epoch)
++                {
++                    h.0 = seed;
++                    from = m;
++                    break;
++                }
++            }
++        }
++        for k in from..n {
++            let at = table + u64::from(k) * 32;
++            // SAFETY: a descriptor slot in title memory.
++            h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
++            if table_prefix_cut() {
++                self.table_prefixes.insert((table, k + 1), h.0);
++            }
++        }
++        if table_hash_cache() {
++            let hashes = self.table_ranges.entry((table, n)).or_default();
++            if !hashes.contains(&h.0) {
++                hashes.push(h.0);
++            }
++        }
++        (table, n, h.0)
++    }
++
+     /// The descriptors a shader reads through tables. Tables holding a
+     /// constant buffer are made afresh for the draw in dynamic slots, with
+     /// the constant data copied to upload memory when the list is
+@@ -4653,18 +4858,25 @@ impl State {
+                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                 continue;
+             }
+-            // The table and what its entries hold (record words).
+-            let key = {
+-                let mut h = RecordHash::default();
+-                for k in 0..n {
+-                    let at = table + u64::from(k) * 32;
+-                    // SAFETY: a descriptor slot in title memory.
+-                    h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+-                }
+-                (table, n, h.0)
+-            };
+             // Who reads of it, and as what, as far as [`readable`] goes by it.
+             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
++            // Under the same condition that already skips a ready table's
++            // entries, an exact hash made in this list needs no read either
++            // ([`table_hash_cache`]).
++            let cached = if table_hash_cache() && ready_once() && selected.is_empty() && !group.has_uav {
++                self.table_ranges.get(&(table, n)).and_then(|hashes| {
++                    hashes
++                        .iter()
++                        .copied()
++                        .find(|&h| table_ready(&self.fresh_tables, &(table, n, h), reader, list.epoch()))
++                })
++            } else {
++                None
++            };
++            let key = match cached {
++                Some(hash) => (table, n, hash),
++                None => self.table_key(table, n, reader, list.epoch()),
++            };
+             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                 let first = known.first;
+                 // This reader had it brought up to date, and nothing in the
+@@ -5043,7 +5255,7 @@ impl State {
+ 
+     /// Binds vertex buffers holding the rectangles of vertices `first..first
+     /// + count` as triangles, made when the list is submitted.
+-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
++    fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> bool {
+         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+             return false;
+         };
+@@ -5099,6 +5311,7 @@ impl State {
+             };
+             // SAFETY: an open list; the view names live scratch memory.
+             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
++            self.note_vertex_bind(slot, view);
+         }
+         true
+     }

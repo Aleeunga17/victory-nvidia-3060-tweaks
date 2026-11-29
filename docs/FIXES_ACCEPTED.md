@@ -1,27 +1,31 @@
-# Accepted fixes
+# Compiled fixes (testing pending)
 
-These three switches are in the current binary and in the active profile.
-They were tested together in city/driving scenes and accepted: the user reported
-less stutter while driving and a good picture. Do not re-test them as "new".
+These three switches are compiled into the release binary and are also present in
+the profile templates, but they are **default off in the executable**. Enable them
+one at a time for a clean A/B test. Earlier ad-hoc runs felt better while driving
+(less stutter, very good picture), but the formal test round is still pending.
 
 | Switch | Effect | Status |
 |---|---|---|
-| `VICTORY_DRAW_CULL_AUTO=1` | automatic draw culling | accepted |
-| `VICTORY_ROOT_CONST_CACHE=1` | skip repeated identical root-constant driver calls | accepted |
-| `VICTORY_BAKE_DETECT_CACHE=1` | memoize the shader-hash half of bake detection per host pipeline | accepted |
+| `VICTORY_DRAW_CULL_AUTO=1` | adaptive draw culling for small objects | compiled, default off |
+| `VICTORY_ROOT_CONST_CACHE=1` | skip repeated identical root-constant driver calls | compiled, default off |
+| `VICTORY_BAKE_DETECT_CACHE=1` | memoize the shader-hash half of bake detection per host pipeline | compiled, default off |
 
-Binary: `victory-draw-cull-auto.exe`
-SHA-256: `1462EAB8200CDF0729A807D69328DD1D06A2DFDC9078FA57E309B3C168107F20`
+Build: `victory.exe`, from `source/` commit `03e7fba4`.
+SHA-256: `A243BD2986092AF80FF0A93178D75E602933BF4FDDA6498F96C34615914FD7EA`
 
-## Saved display settings
+## Display and frame generation
 
-From the F1 menu, saved by the user and copied to a backup on 2026-11-29:
+Saved F1 settings from the 2026-11-29 backup:
 
-- `VICTORY_MENU_FG_TYPE=dlss`
-- `VICTORY_MENU_FRAMEGEN=6`
 - `DLSS=performance`, `VICTORY_MENU_DLSS=performance`
 - `VICTORY_MENU_S_RES=540` (Series S picture)
+- `VICTORY_MENU_FG_TYPE=dlss`
+- `VICTORY_MENU_FRAMEGEN=6` (saved value, unchanged)
 - `VICTORY_TEXTURE_ROOM_PERCENT=80`
 
-The F1 menu says **6X**. 4X was mentioned verbally, but the saved file says 6;
-do not change it without a new confirmation.
+The user reports using **4x frame generation from MFG Unlocker**
+(`VICTORY_MFG_UNLOCKER=1`). That 4x multiplier is separate from the saved DLSS FG
+value; do not change the saved `6` without a new explicit confirmation.
+
+Discord: <https://discord.gg/E6YvGBYxSn>

@@ -1,7 +1,7 @@
 {
     "name":  "nvidia-camp-iabind-cache",
-    "binary":  "victory-draw-cull-auto.exe",
-    "sha256":  "1462EAB8200CDF0729A807D69328DD1D06A2DFDC9078FA57E309B3C168107F20",
+    "binary":  "victory.exe",
+    "sha256":  "A243BD2986092AF80FF0A93178D75E602933BF4FDDA6498F96C34615914FD7EA",
     "cacheDir":  "cache-watch-large-xmem-1038",
     "dataDir":  "data-watch-large-xmem-1038",
     "homeDir":  "nvidia-f1-home-watch-large-xmem-1038",
